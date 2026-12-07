@@ -5,9 +5,9 @@
 # first-contributions/first-contributions
 # https://github.com/EddieHubCommunity/BioDrop  notify-existing
 
-fossasia/visdom
-fossasia/eventyay
-fossasia/voxbento
+fossasia/visdom @hpdang @Saksham-Sirohi @Rachit7168 @ArnavBallinCode
+fossasia/eventyay @hpdang @Saksham-Sirohi @Rachit7168 @ArnavBallinCode
+fossasia/voxbento @hpdang @Saksham-Sirohi @Rachit7168 @ArnavBallinCode
 fossasia/eventyay-interpretation
 fossasia/eventyay-exhibition
 fossasia/eventyay-stripe
