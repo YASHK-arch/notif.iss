@@ -21,3 +21,11 @@ fossasia/voxbento @hpdang
 Each line has its own allowlist. If you leave names off a line, the global `ALLOWED_ISSUE_AUTHORS` secret is used; if that secret is unset, the four default people are used. Commit and push `repos.txt`; the workflow runs immediately and uses the changed rules.
 
 Run `python repo_watcher.py cloud --dry-run` to inspect candidates without writes.
+
+## Test signal
+
+The **Mark new issue as received** workflow adds an 👀 reaction immediately whenever
+an issue is opened in this repository. It confirms GitHub Actions received the issue
+event. The separate **Issue-to-draft-PR bot** runs on its schedule (or from **Run
+workflow**) and creates the draft PR only when the issue is eligible and all required
+secrets are configured.
