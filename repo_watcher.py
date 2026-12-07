@@ -1,484 +1,137 @@
 #!/usr/bin/env python3
-"""
-GitHub Issue Watcher
---------------------
-Track GitHub repos and get an email when:
-  * a new issue is opened
-  * an issue carries the "good first issue" label  (subject gets a 🚨 alert emoji)
-
-Usage:
-  python repo_watcher.py add owner/repo [https://github.com/o/r ...] [--notify-existing-gfi]
-  python repo_watcher.py remove owner/repo
-  python repo_watcher.py list
-  python repo_watcher.py check [--dry-run]     # one polling pass (good for cron)
-  python repo_watcher.py watch [--interval 300]# keep polling forever
-  python repo_watcher.py test-email            # verify SMTP settings
-  python repo_watcher.py cloud                 # repos.txt + state.json mode (GitHub Actions)
-
-Config comes from environment variables or a .env file next to this script.
-Pure standard library - no pip install needed.
-"""
-import argparse
-import html
-import json
-import os
-import re
-import smtplib
-import sqlite3
-import ssl
-import sys
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
+"""Create draft PRs for allowlisted, unassigned GitHub issues."""
+import argparse, base64, html, json, os, re, smtplib, sqlite3, ssl, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 
-BASE = Path(__file__).resolve().parent
-API = "https://api.github.com"
-GFI_LABELS = {"good first issue", "good-first-issue"}
-PAGE_SIZE = 100
-MAX_PAGES = 5            # safety cap per repo per pass (500 issues)
-OVERLAP_SECONDS = 120    # re-fetch a little history so nothing slips between polls
-ALERT_EMOJI = "🚨"
-
-
-# --------------------------------------------------------------------------- config
-def load_env():
-    env_file = BASE / ".env"
-    if not env_file.exists():
-        return
-    for line in env_file.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
-
-
-def now_iso(dt=None):
-    return (dt or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def log(msg):
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {msg}", flush=True)
-
-
-# --------------------------------------------------------------------------- storage
+BASE=Path(__file__).resolve().parent; API="https://api.github.com"; GROQ="https://api.groq.com/openai/v1/chat/completions"
+LIMIT=3; PREFIX="notif-issue-"; STATE=BASE/"state.json"; REPOS=BASE/"repos.txt"
+DEFAULT={"hpdang","saksham-sirohi","rachit7168","arnavballincode"}
+def log(x): print(f"[{datetime.now():%F %T}] {x}",flush=True)
+def iso(d=None): return (d or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
+def env():
+ p=BASE/".env"
+ if p.exists():
+  for x in p.read_text().splitlines():
+   if "=" in x and not x.lstrip().startswith("#"):
+    k,v=x.split("=",1); os.environ.setdefault(k.strip(),v.strip().strip("'\""))
+def allow(names=None):
+ """Use a repo's names when supplied, otherwise the global/default list."""
+ raw=names if names is not None else os.getenv("ALLOWED_ISSUE_AUTHORS",",".join(DEFAULT))
+ return {x.strip().lstrip("@").lower() for x in raw if x.strip()} if not isinstance(raw,str) else {x.strip().lstrip("@").lower() for x in raw.split(",") if x.strip()}
 def db(path=None):
-    path = path or Path(os.environ.get("WATCHER_DB", BASE / "watcher.db"))
-    conn = sqlite3.connect(path)
-    conn.row_factory = sqlite3.Row
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS repos (
-            full_name    TEXT PRIMARY KEY,
-            added_at     TEXT NOT NULL,
-            last_checked TEXT
-        );
-        CREATE TABLE IF NOT EXISTS issues (
-            repo         TEXT NOT NULL,
-            number       INTEGER NOT NULL,
-            gfi_notified INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (repo, number)
-        );
-        """
-    )
-    return conn
-
-
-# --------------------------------------------------------------------------- GitHub
-class GitHubError(Exception):
-    pass
-
-
-class RateLimited(GitHubError):
-    pass
-
-
-def parse_repo(text):
-    """Accept 'owner/name' or a github.com URL."""
-    text = text.strip()
-    m = re.match(r"^(?:https?://)?(?:www\.)?github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?(?:/.*)?$", text)
-    if m:
-        return f"{m.group(1)}/{m.group(2)}"
-    m = re.match(r"^([\w.-]+)/([\w.-]+)$", text)
-    if m:
-        return f"{m.group(1)}/{m.group(2)}"
-    raise ValueError(f"Not a valid repo: {text!r} (use owner/name or a GitHub URL)")
-
-
-def gh_get(path, params=None):
-    url = API + path
-    if params:
-        url += "?" + urllib.parse.urlencode(params)
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-        "User-Agent": "gh-issue-watcher",
-    }
-    token = os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            return json.load(resp)
-    except urllib.error.HTTPError as e:
-        if e.code == 404:
-            raise GitHubError("repo not found (or private - set GITHUB_TOKEN)")
-        if e.code in (403, 429) and e.headers.get("X-RateLimit-Remaining") == "0":
-            reset = e.headers.get("X-RateLimit-Reset")
-            when = datetime.fromtimestamp(int(reset)).strftime("%H:%M:%S") if reset else "later"
-            raise RateLimited(f"GitHub rate limit hit, resets at {when}. Set GITHUB_TOKEN for a higher limit.")
-        raise GitHubError(f"GitHub API error {e.code}: {e.reason}")
-    except urllib.error.URLError as e:
-        raise GitHubError(f"network error: {e.reason}")
-
-
-def fetch_open_issues(repo, since=None):
-    """Open issues (PRs excluded), most recently updated first."""
-    issues = []
-    for page in range(1, MAX_PAGES + 1):
-        params = {"state": "open", "sort": "updated", "direction": "desc",
-                  "per_page": PAGE_SIZE, "page": page}
-        if since:
-            params["since"] = since
-        batch = gh_get(f"/repos/{repo}/issues", params)
-        issues += [i for i in batch if "pull_request" not in i]
-        if len(batch) < PAGE_SIZE:
-            break
-    return issues
-
-
-def is_gfi(issue):
-    return any(l["name"].strip().lower() in GFI_LABELS for l in issue.get("labels", []))
-
-
-# --------------------------------------------------------------------------- email
-def smtp_settings():
-    s = {
-        "host": os.environ.get("SMTP_HOST") or "smtp.gmail.com",
-        "port": int(os.environ.get("SMTP_PORT") or "587"),
-        "user": os.environ.get("SMTP_USER", ""),
-        "password": os.environ.get("SMTP_PASSWORD", ""),
-        "to": os.environ.get("MAIL_TO", ""),
-    }
-    s["from"] = os.environ.get("MAIL_FROM") or s["user"]
-    missing = [k for k in ("user", "password", "to") if not s[k]]
-    if missing:
-        raise RuntimeError(
-            "Email not configured - missing: "
-            + ", ".join({"user": "SMTP_USER", "password": "SMTP_PASSWORD", "to": "MAIL_TO"}[m] for m in missing)
-        )
-    return s
-
-
-def send_email(subject, text, html_body=None):
-    s = smtp_settings()
-    msg = EmailMessage()
-    msg["Subject"] = subject
-    msg["From"] = s["from"]
-    msg["To"] = s["to"]
-    msg.set_content(text)
-    if html_body:
-        msg.add_alternative(html_body, subtype="html")
-    ctx = ssl.create_default_context()
-    if s["port"] == 465:
-        with smtplib.SMTP_SSL(s["host"], s["port"], context=ctx, timeout=30) as smtp:
-            smtp.login(s["user"], s["password"])
-            smtp.send_message(msg)
-    else:
-        with smtplib.SMTP(s["host"], s["port"], timeout=30) as smtp:
-            smtp.starttls(context=ctx)
-            smtp.login(s["user"], s["password"])
-            smtp.send_message(msg)
-
-
-def build_message(repo, issue, kind):
-    n, title, url = issue["number"], issue["title"], issue["html_url"]
-    labels = ", ".join(l["name"] for l in issue.get("labels", [])) or "none"
-    author = issue.get("user", {}).get("login", "unknown")
-    body = (issue.get("body") or "").strip()
-    snippet = body[:600] + ("…" if len(body) > 600 else "")
-
-    if kind == "gfi":
-        subject = f"{ALERT_EMOJI} Good First Issue: {repo} #{n} - {title}"
-        headline = f"{ALERT_EMOJI} GOOD FIRST ISSUE"
-    else:
-        subject = f"New issue: {repo} #{n} - {title}"
-        headline = "New issue"
-
-    text = (
-        f"{headline}\n\n{repo} #{n}: {title}\nBy: {author}\nLabels: {labels}\n{url}\n\n"
-        f"{snippet or '(no description)'}\n"
-    )
-    esc = html.escape
-    html_body = f"""\
-<div style="font-family:system-ui,sans-serif;max-width:600px">
-  <h2 style="margin:0 0 8px;color:{'#d1242f' if kind == 'gfi' else '#1f2328'}">{esc(headline)}</h2>
-  <p style="margin:0 0 4px"><b>{esc(repo)}</b> #{n}</p>
-  <h3 style="margin:0 0 8px"><a href="{esc(url)}">{esc(title)}</a></h3>
-  <p style="margin:0 0 12px;color:#57606a">by {esc(author)} &middot; labels: {esc(labels)}</p>
-  <pre style="white-space:pre-wrap;background:#f6f8fa;padding:12px;border-radius:6px">{esc(snippet or '(no description)')}</pre>
-  <p><a href="{esc(url)}">Open on GitHub &rarr;</a></p>
-</div>"""
-    return subject, text, html_body
-
-
-# --------------------------------------------------------------------------- core logic
-def check_repo(conn, repo, dry_run=False):
-    """Poll one repo. Returns number of notifications sent."""
-    started = datetime.now(timezone.utc)
-    row = conn.execute("SELECT last_checked FROM repos WHERE full_name=?", (repo,)).fetchone()
-    since = None
-    if row and row["last_checked"]:
-        last = datetime.strptime(row["last_checked"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-        since = now_iso(last - timedelta(seconds=OVERLAP_SECONDS))
-
-    issues = fetch_open_issues(repo, since)
-    sent, failed = 0, False
-
-    for issue in sorted(issues, key=lambda i: i["number"]):
-        n = issue["number"]
-        gfi = is_gfi(issue)
-        seen = conn.execute("SELECT gfi_notified FROM issues WHERE repo=? AND number=?", (repo, n)).fetchone()
-
-        if seen is None:
-            kind = "gfi" if gfi else "new"           # brand-new issue
-        elif gfi and not seen["gfi_notified"]:
-            kind = "gfi"                             # label added to an already-seen issue
-        else:
-            continue
-
-        subject, text, html_body = build_message(repo, issue, kind)
-        if dry_run:
-            log(f"[dry-run] would send: {subject}")
-            sent += 1
-            continue
-        try:
-            send_email(subject, text, html_body)
-        except Exception as e:                       # don't mark as seen -> retried next pass
-            log(f"  email failed for {repo}#{n}: {e}")
-            failed = True
-            continue
-        conn.execute(
-            "INSERT INTO issues(repo, number, gfi_notified) VALUES(?,?,?) "
-            "ON CONFLICT(repo, number) DO UPDATE SET gfi_notified=MAX(gfi_notified, excluded.gfi_notified)",
-            (repo, n, 1 if gfi else 0),
-        )
-        conn.commit()
-        sent += 1
-        log(f"  sent {kind}: {repo}#{n} {issue['title'][:60]}")
-
-    if not dry_run and not failed:
-        conn.execute("UPDATE repos SET last_checked=? WHERE full_name=?", (now_iso(started), repo))
-        conn.commit()
-    return sent
-
-
-def check_all(conn, dry_run=False):
-    repos = [r["full_name"] for r in conn.execute("SELECT full_name FROM repos ORDER BY added_at")]
-    if not repos:
-        log("No repos tracked yet. Add one with: python repo_watcher.py add owner/repo")
-        return
-    total = 0
-    for repo in repos:
-        try:
-            total += check_repo(conn, repo, dry_run)
-        except RateLimited as e:
-            log(f"{e} - stopping this pass early.")
-            break
-        except GitHubError as e:
-            log(f"  {repo}: {e}")
-    log(f"Pass complete: {len(repos)} repo(s), {total} notification(s).")
-
-
-# --------------------------------------------------------------------------- commands
-def add_repo(conn, raw, notify_existing_gfi=False):
-    """Validate a repo, baseline its open issues, start tracking. Returns canonical name or None."""
-    try:
-        name = parse_repo(raw)
-        info = gh_get(f"/repos/{name}")
-        canonical = info["full_name"]
-        if conn.execute("SELECT 1 FROM repos WHERE lower(full_name)=lower(?)", (canonical,)).fetchone():
-            print(f"  already tracking {canonical}")
-            return None
-        # Baseline: mark everything currently open as seen so you aren't flooded.
-        existing = fetch_open_issues(canonical)
-        conn.execute("INSERT INTO repos(full_name, added_at, last_checked) VALUES(?,?,?)",
-                     (canonical, now_iso(), None if notify_existing_gfi else now_iso()))
-        for i in existing:
-            # Existing GFI issues are "already notified" (unless asked otherwise);
-            # non-GFI ones stay 0 so a label added later still triggers an alert.
-            notified = 1 if (is_gfi(i) and not notify_existing_gfi) else 0
-            conn.execute("INSERT OR IGNORE INTO issues(repo, number, gfi_notified) VALUES(?,?,?)",
-                         (canonical, i["number"], notified))
-        conn.commit()
-        extra = " (existing good-first-issues will be emailed on next check)" if notify_existing_gfi else ""
-        print(f"  + {canonical} - baseline of {len(existing)} open issue(s){extra}")
-        return canonical
-    except (ValueError, GitHubError) as e:
-        print(f"  ! {raw}: {e}")
-        return None
-
-
-def cmd_add(args):
-    conn = db()
-    for raw in args.repos:
-        add_repo(conn, raw, args.notify_existing_gfi)
-
-
-def cmd_remove(args):
-    conn = db()
-    for raw in args.repos:
-        try:
-            name = parse_repo(raw)
-        except ValueError as e:
-            print(f"  ! {e}")
-            continue
-        cur = conn.execute("DELETE FROM repos WHERE lower(full_name)=lower(?)", (name,))
-        conn.execute("DELETE FROM issues WHERE lower(repo)=lower(?)", (name,))
-        conn.commit()
-        print(f"  - removed {name}" if cur.rowcount else f"  ! {name} was not tracked")
-
-
-def cmd_list(_args):
-    rows = db().execute("SELECT * FROM repos ORDER BY added_at").fetchall()
-    if not rows:
-        print("No repos tracked yet.")
-    for r in rows:
-        print(f"  {r['full_name']:<40} last checked: {r['last_checked'] or 'never'}")
-
-
-def cmd_check(args):
-    check_all(db(), dry_run=args.dry_run)
-
-
-def cmd_watch(args):
-    conn = db()
-    log(f"Watching every {args.interval}s. Ctrl+C to stop.")
-    try:
-        while True:
-            check_all(conn)
-            time.sleep(args.interval)
-    except KeyboardInterrupt:
-        log("Stopped.")
-
-
-def cmd_test_email(_args):
-    send_email(f"{ALERT_EMOJI} GitHub watcher test", "If you can read this, email notifications work.")
-    print("Test email sent.")
-
-
-# --------------------------------------------------------------------------- cloud mode
-# Used by the GitHub Actions workflow: repos come from repos.txt, memory lives in state.json
-# (committed back to the repo after every run), so nothing depends on your PC being on.
-STATE_FILE = BASE / "state.json"
-REPOS_FILE = BASE / "repos.txt"
-
-
-def read_repos_file():
-    wanted = {}
-    if not REPOS_FILE.exists():
-        return wanted
-    for line in REPOS_FILE.read_text(encoding="utf-8").splitlines():
-        parts = line.split("#", 1)[0].split()
-        if not parts:
-            continue
-        try:
-            name = parse_repo(parts[0])
-        except ValueError as e:
-            log(f"repos.txt: {e}")
-            continue
-        wanted[name.lower()] = (name, "notify-existing" in parts[1:])
-    return wanted
-
-
-def load_state(conn):
-    if not STATE_FILE.exists():
-        return
-    state = json.loads(STATE_FILE.read_text(encoding="utf-8") or "{}")
-    for name, last in state.get("repos", {}).items():
-        conn.execute("INSERT INTO repos(full_name, added_at, last_checked) VALUES(?,?,?)", (name, now_iso(), last))
-    for name, rows in state.get("issues", {}).items():
-        conn.executemany("INSERT INTO issues(repo, number, gfi_notified) VALUES(?,?,?)",
-                         [(name, n, flag) for n, flag in rows])
-    conn.commit()
-
-
-def save_state(conn):
-    repos = {r["full_name"]: r["last_checked"]
-             for r in conn.execute("SELECT full_name, last_checked FROM repos ORDER BY full_name")}
-    issues = {}
-    for r in conn.execute("SELECT repo, number, gfi_notified FROM issues ORDER BY repo, number"):
-        issues.setdefault(r["repo"], []).append([r["number"], r["gfi_notified"]])
-    body = ",\n".join(f" {json.dumps(k)}:{json.dumps(v, separators=(',', ':'))}" for k, v in issues.items())
-    STATE_FILE.write_text(
-        '{"repos":' + json.dumps(repos, sort_keys=True) + ',\n"issues":{\n' + body + "\n}}\n",
-        encoding="utf-8",
-    )
-
-
-def cmd_cloud(_args):
-    conn = db(":memory:")
-    load_state(conn)
-    wanted = read_repos_file()
-    tracked = {r["full_name"] for r in conn.execute("SELECT full_name FROM repos")}
-
-    for name in sorted(tracked):                       # removed from repos.txt -> stop tracking
-        if name.lower() not in wanted:
-            conn.execute("DELETE FROM repos WHERE full_name=?", (name,))
-            conn.execute("DELETE FROM issues WHERE repo=?", (name,))
-            log(f"  - no longer tracking {name}")
-    tracked_lower = {t.lower() for t in tracked}
-    for lower, (name, notify_existing) in wanted.items():   # new in repos.txt -> baseline
-        if lower not in tracked_lower:
-            add_repo(conn, name, notify_existing)
-    conn.commit()
-
-    try:
-        check_all(conn)
-    finally:
-        save_state(conn)
-
-
+ c=sqlite3.connect(path or BASE/"watcher.db"); c.row_factory=sqlite3.Row
+ c.executescript("CREATE TABLE IF NOT EXISTS repos(name TEXT PRIMARY KEY,last TEXT);CREATE TABLE IF NOT EXISTS jobs(repo TEXT,num INTEGER,status TEXT,pr INTEGER,url TEXT,updated TEXT,PRIMARY KEY(repo,num));")
+ return c
+def req(method,path,data=None,params=None):
+ u=API+path+("?"+urllib.parse.urlencode(params) if params else ""); h={"Accept":"application/vnd.github+json","X-GitHub-Api-Version":"2022-11-28","User-Agent":"notif-iss"}
+ if os.getenv("BOT_GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN"): h["Authorization"]="Bearer "+(os.getenv("BOT_GITHUB_TOKEN") or os.getenv("GITHUB_TOKEN"))
+ b=json.dumps(data).encode() if data is not None else None
+ if b:h["Content-Type"]="application/json"
+ try:
+  with urllib.request.urlopen(urllib.request.Request(u,b,h,method=method),timeout=90) as r: return json.loads(r.read() or "null")
+ except urllib.error.HTTPError as e: raise RuntimeError(f"GitHub {e.code}: {e.read().decode(errors='replace')[:300]}")
+def get(path,params=None): return req("GET",path,params=params)
+def repo_name(x):
+ m=re.search(r"github\.com/([\w.-]+/[\w.-]+)|^([\w.-]+/[\w.-]+)$",x.strip())
+ if not m: raise ValueError(f"invalid repo {x}")
+ return m.group(1) or m.group(2)
+def open_issues(repo,since=None):
+ p={"state":"open","sort":"created","direction":"asc","per_page":100};
+ if since:p["since"]=since
+ return [x for x in get(f"/repos/{repo}/issues",p) if "pull_request" not in x]
+def eligible(i,authors=None): return not i.get("assignees") and (i.get("user") or {}).get("login","").lower() in allow(authors)
+def live(repo): return [p for p in get(f"/repos/{repo}/pulls",{"state":"open","per_page":100}) if p.get("draft") and p.get("head",{}).get("ref","").startswith(PREFIX)]
+def mail(subject,text,body=None):
+ host=os.getenv("SMTP_HOST","smtp.gmail.com"); port=int(os.getenv("SMTP_PORT","587")); user=os.getenv("SMTP_USER",""); pw=os.getenv("SMTP_PASSWORD",""); to=os.getenv("MAIL_TO","")
+ if not(user and pw and to): raise RuntimeError("SMTP_USER, SMTP_PASSWORD, MAIL_TO required")
+ m=EmailMessage(); m["Subject"]=subject;m["From"]=os.getenv("MAIL_FROM") or user;m["To"]=to;m.set_content(text)
+ if body:m.add_alternative(body,subtype="html")
+ with (smtplib.SMTP_SSL(host,port,context=ssl.create_default_context()) if port==465 else smtplib.SMTP(host,port)) as s:
+  if port!=465:s.starttls(context=ssl.create_default_context())
+  s.login(user,pw);s.send_message(m)
+def groq(payload):
+ key=os.getenv("GROQ_API_KEY");
+ if not key:raise RuntimeError("GROQ_API_KEY required")
+ sys="Return strict JSON: {summary:string,body:string,changes:[{path:string,content:string}]}. Implement only the issue. Never return a binary, secret, lockfile, or markdown fences. Return changes:[] if not safely solvable."
+ data={"model":os.getenv("GROQ_MODEL","openai/gpt-oss-120b"),"temperature":.1,"response_format":{"type":"json_object"},"messages":[{"role":"system","content":sys},{"role":"user","content":json.dumps(payload)}]}
+ r=urllib.request.Request(GROQ,data=json.dumps(data).encode(),headers={"Authorization":"Bearer "+key,"Content-Type":"application/json"},method="POST")
+ try:
+  with urllib.request.urlopen(r,timeout=120) as x:return json.loads(json.load(x)["choices"][0]["message"]["content"])
+ except Exception as e:raise RuntimeError(f"Groq failed: {e}")
+def context(repo,issue):
+ info=get(f"/repos/{repo}"); branch=info["default_branch"]; tree=get(f"/repos/{repo}/git/trees/{branch}",{"recursive":"1"}).get("tree",[]); files={}; total=0
+ for x in tree:
+  p=x.get("path","")
+  if x.get("type")!="blob" or x.get("size",0)>30000 or not re.search(r"\.(py|js|ts|tsx|java|go|rs|rb|php|json|ya?ml|md)$",p,re.I):continue
+  try:
+   c=base64.b64decode(get(f"/repos/{repo}/contents/{urllib.parse.quote(p,safe='/')}",{"ref":branch}).get("content","")).decode("utf8","replace")[:12000];files[p]=c;total+=len(c)
+   if len(files)>=12 or total>70000:break
+  except Exception:pass
+ return branch,{"repository":{"name":repo,"description":info.get("description"),"default_branch":branch},"issue":{"number":issue["number"],"title":issue["title"],"body":issue.get("body"),"url":issue["html_url"]},"files":files}
+def safe(p): return isinstance(p,str) and p and not p.startswith(("/","\\")) and ".." not in Path(p).parts and "\\" not in p
+def draft(repo,issue):
+ base,payload=context(repo,issue); out=groq(payload); changes=out.get("changes",[]) if isinstance(out,dict) else []
+ if not changes or len(changes)>12:raise RuntimeError("Groq supplied no safe change set")
+ parent=get(f"/repos/{repo}/git/ref/heads/{base}")["object"]["sha"]; base_tree=get(f"/repos/{repo}/git/commits/{parent}")["tree"]["sha"]; entries=[]
+ for x in changes:
+  p,c=x.get("path"),x.get("content")
+  if not safe(p) or not isinstance(c,str) or len(c.encode())>100000:raise RuntimeError("unsafe generated file")
+  entries.append({"path":p,"mode":"100644","type":"blob","sha":req("POST",f"/repos/{repo}/git/blobs",{"content":c,"encoding":"utf-8"})["sha"]})
+ tree=req("POST",f"/repos/{repo}/git/trees",{"base_tree":base_tree,"tree":entries}); title=str(out.get("summary") or f"Fix #{issue['number']}: {issue['title']}")[:180]; commit=req("POST",f"/repos/{repo}/git/commits",{"message":title,"tree":tree["sha"],"parents":[parent]}); branch=f"{PREFIX}{issue['number']}-{int(time.time())}"
+ req("POST",f"/repos/{repo}/git/refs",{"ref":"refs/heads/"+branch,"sha":commit["sha"]}); body=str(out.get("body") or "Automated initial implementation for review.")+f"\n\nCloses #{issue['number']}\n\n_Generated by notif.iss; review carefully._"
+ return req("POST",f"/repos/{repo}/pulls",{"title":title,"head":branch,"base":base,"body":body,"draft":True})
+def putjob(c,r,i,status,pr=None):
+ c.execute("INSERT INTO jobs VALUES(?,?,?,?,?,?) ON CONFLICT(repo,num) DO UPDATE SET status=excluded.status,pr=excluded.pr,url=excluded.url,updated=excluded.updated",(r,i["number"],status,pr.get("number") if pr else None,pr.get("html_url") if pr else None,iso()));c.commit()
+def check(c,r,dry=False,authors=None):
+ row=c.execute("SELECT last FROM repos WHERE name=?",(r,)).fetchone(); since=iso(datetime.strptime(row["last"],"%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)-timedelta(seconds=120)) if row and row["last"] else None; issues=open_issues(r,since)
+ for i in issues:
+  if not c.execute("SELECT 1 FROM jobs WHERE repo=? AND num=?",(r,i["number"])).fetchone():putjob(c,r,i,"pending" if eligible(i,authors) else "skipped")
+ cap=LIMIT-len(live(r)); n=0
+ for j in c.execute("SELECT num FROM jobs WHERE repo=? AND status='pending' ORDER BY num",(r,)):
+  if cap<=0:log(f"  {r}: at its 3-draft limit; remaining jobs queued");break
+  i=next((x for x in issues if x["number"]==j["num"]),None)
+  if not i:continue
+  if dry:log(f"[dry-run] would create draft PR for {r}#{j['num']}");cap-=1;n+=1;continue
+  try:
+   pr=draft(r,i);putjob(c,r,i,"opened",pr);cap-=1;n+=1;log(f"  opened {pr['html_url']}")
+   try:mail(f"Draft PR ready: {r} #{pr['number']}",f"Review draft PR for issue #{i['number']}: {pr['html_url']}",f'<p>Review <a href="{html.escape(pr["html_url"])}">draft PR #{pr["number"]}</a> for {html.escape(r)}.</p>')
+   except Exception as e:log(f"  PR opened but email failed: {e}")
+  except Exception as e:log(f"  {r}#{j['num']} remains queued: {e}")
+ if not dry:c.execute("UPDATE repos SET last=? WHERE name=?",(iso(),r));c.commit()
+ return n
+def load(c):
+ if not STATE.exists():return
+ x=json.loads(STATE.read_text() or "{}")
+ if x.get("version")!=2:return
+ for r,last in x.get("repos",{}).items():c.execute("INSERT OR IGNORE INTO repos VALUES(?,?)",(r,last))
+ for r,js in x.get("jobs",{}).items():
+  for j in js:c.execute("INSERT OR REPLACE INTO jobs VALUES(?,?,?,?,?,?)",(r,j["num"],j["status"],j.get("pr"),j.get("url"),j["updated"]))
+ c.commit()
+def save(c):
+ x={"version":2,"repos":{z["name"]:z["last"] for z in c.execute("SELECT * FROM repos")},"jobs":{}}
+ for j in c.execute("SELECT * FROM jobs ORDER BY repo,num"):x["jobs"].setdefault(j["repo"],[]).append(dict(j))
+ STATE.write_text(json.dumps(x,indent=2)+"\n")
+def repo_rules():
+ """Parse `owner/repo @person ...`; no people means the global/default list."""
+ rules={}
+ for line in REPOS.read_text().splitlines():
+  fields=line.split("#",1)[0].split()
+  if fields: rules[repo_name(fields[0])]=[x for x in fields[1:] if x.startswith("@")]
+ return rules
+def cloud(dry=False):
+ c=db(":memory:");load(c); rules=repo_rules(); wanted=set(rules)
+ for r in wanted:
+  if not c.execute("SELECT 1 FROM repos WHERE name=?",(r,)).fetchone():c.execute("INSERT INTO repos VALUES(?,?)",(r,iso()))
+ for r in list(c.execute("SELECT name FROM repos")):
+  if r["name"] not in wanted:c.execute("DELETE FROM repos WHERE name=?",(r["name"],));c.execute("DELETE FROM jobs WHERE repo=?",(r["name"],))
+ c.commit(); total=sum(check(c,r,dry,rules[r] or None) for r in wanted);save(c);log(f"Pass complete: {total} draft PR(s) opened.")
 def main():
-    load_env()
-    p = argparse.ArgumentParser(description="Track GitHub repos and email new / good-first-issue issues.")
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    a = sub.add_parser("add", help="start tracking repos")
-    a.add_argument("repos", nargs="+")
-    a.add_argument("--notify-existing-gfi", action="store_true",
-                   help="also email currently-open good first issues on the next check")
-    a.set_defaults(fn=cmd_add)
-
-    r = sub.add_parser("remove", help="stop tracking repos")
-    r.add_argument("repos", nargs="+")
-    r.set_defaults(fn=cmd_remove)
-
-    sub.add_parser("list", help="show tracked repos").set_defaults(fn=cmd_list)
-
-    c = sub.add_parser("check", help="run one polling pass")
-    c.add_argument("--dry-run", action="store_true", help="print what would be sent; change nothing")
-    c.set_defaults(fn=cmd_check)
-
-    w = sub.add_parser("watch", help="poll continuously")
-    w.add_argument("--interval", type=int, default=int(os.environ.get("POLL_INTERVAL", "300")),
-                   help="seconds between passes (default 300)")
-    w.set_defaults(fn=cmd_watch)
-
-    sub.add_parser("test-email", help="send a test email").set_defaults(fn=cmd_test_email)
-    sub.add_parser("cloud", help="one pass driven by repos.txt + state.json (used by GitHub Actions)").set_defaults(fn=cmd_cloud)
-
-    args = p.parse_args()
-    try:
-        args.fn(args)
-    except RuntimeError as e:
-        sys.exit(f"Error: {e}")
-
-
-if __name__ == "__main__":
-    main()
+ env();p=argparse.ArgumentParser();s=p.add_subparsers(dest="cmd",required=True);s.add_parser("cloud").add_argument("--dry-run",action="store_true");s.add_parser("check").add_argument("--dry-run",action="store_true");w=s.add_parser("watch");w.add_argument("--interval",type=int,default=300);a=p.parse_args()
+ if a.cmd=="cloud":cloud(a.dry_run)
+ elif a.cmd=="check":
+  c=db();[check(c,r["name"],a.dry_run) for r in c.execute("SELECT name FROM repos")]
+ else:
+  while True:cloud();time.sleep(a.interval)
+if __name__=="__main__":main()
