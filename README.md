@@ -4,9 +4,9 @@ Creates draft PRs for new, unassigned issues opened by selected GitHub users. Th
 
 Every repository independently allows at most three open bot draft PRs. Further eligible issues stay queued until one of that repository's drafts closes. Groq receives the issue plus a small source snapshot, proposes text-file changes, and the bot opens a draft PR. A direct review link is emailed to `MAIL_TO`.
 
-Set these GitHub Actions secrets: `BOT_GITHUB_TOKEN` (fine-grained token with Contents read/write, Pull requests read/write, Issues read for every target repo), `GROQ_API_KEY`, `SMTP_USER`, `SMTP_PASSWORD`, and `MAIL_TO`. Optional: `SMTP_HOST`, `SMTP_PORT`, `MAIL_FROM`, `GROQ_MODEL`, and `ALLOWED_ISSUE_AUTHORS` (comma-separated logins, replacing the default allowlist).
+Set these GitHub Actions secrets: `BOT_GITHUB_TOKEN` (a token for **your GitHub account** with Contents read/write and Pull requests read/write for your forks, plus Issues read for every target repo), `GROQ_API_KEY`, `SMTP_USER`, `SMTP_PASSWORD`, and `MAIL_TO`. Optional: `SMTP_HOST`, `SMTP_PORT`, `MAIL_FROM`, `GROQ_MODEL`, and `ALLOWED_ISSUE_AUTHORS` (comma-separated logins, replacing the default allowlist).
 
-The standard GitHub Actions token cannot normally create PRs in Fossasia repositories; use the bot token.
+You do not need Fossasia write access. The bot creates or reuses a fork under the account owning `BOT_GITHUB_TOKEN`, writes the generated branch there, then opens a draft PR from that fork to Fossasia. The token needs permission to create forks and write to your own forks.
 
 ## Choose people per repository
 

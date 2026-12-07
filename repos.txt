@@ -8,10 +8,6 @@
 fossasia/visdom @hpdang @Saksham-Sirohi @Rachit7168 @ArnavBallinCode
 fossasia/eventyay @hpdang @Saksham-Sirohi @Rachit7168 @ArnavBallinCode
 fossasia/voxbento @hpdang @Saksham-Sirohi @Rachit7168 @ArnavBallinCode
-fossasia/eventyay-interpretation
-fossasia/eventyay-exhibition
-fossasia/eventyay-stripe
-fossasia/eventyay-teamshifts
 
-YASHK-arch/notif.iss
-YASHK-arch/RepoOwl-extension
+YASHK-arch/notif.iss @YASHK-arch
+
